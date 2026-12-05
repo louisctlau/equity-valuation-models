@@ -1,13 +1,13 @@
 {
- "snapshot_date": "2026-12-03",
- "snapshot_datetime": "2026-12-03T18:28-05:00",
- "rf": 0.05075999736785888,
+ "snapshot_date": "2026-12-05",
+ "snapshot_datetime": "2026-12-05T10:32-05:00",
+ "rf": 0.050219998359680176,
  "erp": 0.045,
  "universe": 503,
  "ok": 503,
  "failed": [],
  "coverage": {
-  "ddm_gordon": 420,
+  "ddm_gordon": 419,
   "ddm_two_stage": 421,
   "fcfe": 503,
   "pe_comps": 480,
