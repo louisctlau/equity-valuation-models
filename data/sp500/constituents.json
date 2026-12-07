@@ -56,14 +56,6 @@
   "cik": "2488"
  },
  {
-  "symbol": "AES",
-  "yahoo_symbol": "AES",
-  "name": "AES Corporation",
-  "sector": "Utilities",
-  "sub_industry": "Independent Power Producers & Energy Traders",
-  "cik": "874761"
- },
- {
   "symbol": "AFL",
   "yahoo_symbol": "AFL",
   "name": "Aflac",
@@ -494,14 +486,6 @@
   "sector": "Consumer Discretionary",
   "sub_industry": "Computer & Electronics Retail",
   "cik": "764478"
- },
- {
-  "symbol": "TECH",
-  "yahoo_symbol": "TECH",
-  "name": "Bio-Techne",
-  "sector": "Health Care",
-  "sub_industry": "Life Sciences Tools & Services",
-  "cik": "842023"
  },
  {
   "symbol": "BIIB",
@@ -3152,6 +3136,14 @@
   "cik": "1783879"
  },
  {
+  "symbol": "RKT",
+  "yahoo_symbol": "RKT",
+  "name": "Rocket Companies",
+  "sector": "Financials",
+  "sub_industry": "Commercial & Residential Mortgage Finance",
+  "cik": "1805284"
+ },
+ {
   "symbol": "ROK",
   "yahoo_symbol": "ROK",
   "name": "Rockwell Automation",
@@ -3262,6 +3254,14 @@
   "sector": "Information Technology",
   "sub_industry": "Systems Software",
   "cik": "1373715"
+ },
+ {
+  "symbol": "SN",
+  "yahoo_symbol": "SN",
+  "name": "SharkNinja",
+  "sector": "Consumer Discretionary",
+  "sub_industry": "Household Appliances",
+  "cik": "1957132"
  },
  {
   "symbol": "SHW",

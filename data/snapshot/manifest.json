@@ -1,7 +1,7 @@
 {
- "snapshot_date": "2026-12-05",
- "snapshot_datetime": "2026-12-05T10:32-05:00",
- "rf": 0.050219998359680176,
+ "snapshot_date": "2026-12-07",
+ "snapshot_datetime": "2026-12-07T18:28-05:00",
+ "rf": 0.05004000186920166,
  "erp": 0.045,
  "universe": 503,
  "ok": 503,
@@ -10,9 +10,9 @@
   "ddm_gordon": 419,
   "ddm_two_stage": 421,
   "fcfe": 503,
-  "pe_comps": 480,
+  "pe_comps": 479,
   "pb_comps": 472,
-  "ev_ebita": 455,
+  "ev_ebita": 454,
   "book_value": 503,
   "liquidation": 503,
   "replacement_cost": 503
