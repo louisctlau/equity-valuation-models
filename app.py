@@ -16,7 +16,7 @@ import json
 import statistics
 import urllib.request
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -65,19 +65,22 @@ MODEL_MARKERS = {
 def _load_json_remote_first(url, local_path):
     """Fetch a snapshot JSON from its raw GitHub URL; fall back to the
     bundled local file on any failure (offline, timeout, bad payload).
-    Returns None only when both sources fail / are unusable."""
+    Returns (data, source) where source is "GitHub" or "bundled local
+    fallback", so the caption can say where the numbers came from
+    instead of silently serving the bundled copy. (None, None) only
+    when both sources fail / are unusable."""
     try:
         with urllib.request.urlopen(url, timeout=10) as resp:
             data = json.load(resp)
         if isinstance(data, dict) and data:
-            return data
+            return data, "GitHub"
     except Exception:
         pass
     try:
         with open(local_path) as f:
-            return json.load(f)
+            return json.load(f), "bundled local fallback"
     except Exception:
-        return None
+        return None, None
 
 
 @st.cache_data(ttl=3600)
@@ -85,15 +88,16 @@ def load_snapshot():
     # ttl=3600 is what makes the remote fetch live: without it the cache
     # would hold the first-loaded batch for the app's whole lifetime and a
     # new push still would not show until a reboot.
-    data = _load_json_remote_first(SNAP_URL, SNAP)
+    data, source = _load_json_remote_first(SNAP_URL, SNAP)
     if data is None:
         raise RuntimeError("Could not load snapshot from GitHub or local file")
-    return data
+    return data, source
 
 
 @st.cache_data(ttl=3600)
 def load_history():
-    return _load_json_remote_first(HIST_URL, HIST)
+    data, _source = _load_json_remote_first(HIST_URL, HIST)
+    return data
 
 
 
@@ -144,13 +148,71 @@ def batch_label(man):
     return man["snapshot_date"]
 
 
+def batch_age(man):
+    """(calendar_days, weekdays) from the batch date to Toronto today.
+
+    The batch date is the snapshot_datetime's Toronto calendar date
+    when recorded (snapshot_date alone can be a UTC date a day ahead
+    of Toronto). Weekdays approximate trading days — holidays are not
+    modelled, so a holiday can make a fresh batch look one weekday
+    older than it is; the stale threshold has slack for that.
+    Returns (None, None) if the manifest carries no parseable date."""
+    batch_date = None
+    raw = man.get("snapshot_datetime")
+    if raw:
+        try:
+            batch_date = (datetime.fromisoformat(raw)
+                          .astimezone(ZoneInfo("America/Toronto")).date())
+        except Exception:
+            batch_date = None
+    if batch_date is None:
+        try:
+            batch_date = datetime.strptime(
+                man["snapshot_date"], "%Y-%m-%d").date()
+        except Exception:
+            return None, None
+    today = datetime.now(ZoneInfo("America/Toronto")).date()
+    cal = (today - batch_date).days
+    weekdays, d = 0, batch_date
+    while d < today:
+        d += timedelta(days=1)
+        if d.weekday() < 5:
+            weekdays += 1
+    return cal, weekdays
+
+
+def rf_label(man):
+    """Risk-free rate with its actual source. Older batches recorded
+    no source — say so rather than claiming ^TNX, since the builder
+    silently substitutes a 5.0% fallback when ^TNX fails."""
+    src = man.get("rf_source")
+    if src == "^TNX":
+        when = f" {man['rf_date']}" if man.get("rf_date") else ""
+        return f"risk-free {man['rf']:.2%} (^TNX{when})"
+    if src == "fallback":
+        return (f"risk-free {man['rf']:.2%} (fallback — ^TNX was "
+                "unavailable for this batch)")
+    return f"risk-free {man['rf']:.2%} (source not recorded in this batch)"
+
+
+def price_date_label(man):
+    """Price-bar date(s) recorded in the manifest. Older batches
+    recorded none — say so rather than implying the batch date."""
+    latest, earliest = man.get("price_date"), man.get("price_date_min")
+    if not latest:
+        return "price date not recorded in this batch"
+    if earliest and earliest != latest:
+        return f"prices as of {earliest} to {latest}"
+    return f"prices as of {latest}"
+
+
 def main():
     st.set_page_config(page_title="S&P 500 - Equity Valuation: 9 Models", layout="wide")
     # Sidebar nav is hidden: the app is a single-page lookup, and the
     # changelog page is reached via the link under the title (USMS pattern).
     st.markdown("<style>[data-testid='stSidebarNav']{display:none;}</style>",
                 unsafe_allow_html=True)
-    data = load_snapshot()
+    data, data_source = load_snapshot()
     hist = load_history()
     man, tickers = data["manifest"], data["tickers"]
 
@@ -158,12 +220,25 @@ def main():
     st.markdown("<p style='color:red;'>For educational and experimental purposes "
                 "only. Not investment advice.</p>",
                 unsafe_allow_html=True)
+    cal_age, weekday_age = batch_age(man)
+    age_txt = ""
+    if cal_age is not None:
+        age_txt = (f" · batch age {cal_age}d "
+                   f"({weekday_age} weekday{'s' if weekday_age != 1 else ''})")
     st.caption(
-        f"Last batch loaded **{batch_label(man)}** · {man['ok']} of {man['universe']} "
+        f"Last batch loaded **{batch_label(man)}**{age_txt} · "
+        f"data via {data_source} · {price_date_label(man)} · "
+        f"{man['ok']} of {man['universe']} "
         f"constituents valued · {len(man['failed'])} failed · "
-        f"risk-free {man['rf']:.2%} (^TNX) · ERP {man['erp']:.1%} · "
+        f"{rf_label(man)} · ERP {man['erp']:.1%} · "
         f"refreshed daily. Sector medians anchor the relative models."
     )
+    if weekday_age is not None and weekday_age > 2:
+        st.warning(
+            f"Stale snapshot: this batch is {weekday_age} weekdays old "
+            f"(loaded {batch_label(man)}, data via {data_source}). "
+            "The daily refresh may have failed — treat every value "
+            "below as of the batch date, not today.")
     st.page_link("pages/changelog.py", label="Changelog")
     tab_lookup, tab_breadth = st.tabs(["Ticker lookup", "Market breadth"])
 
@@ -358,88 +433,110 @@ def main():
     with tab_breadth:
         st.header("Market breadth — all constituents")
         st.write(
-            "Breadth gauge from the latest snapshot: each constituent's mean "
-            "model value versus its price. Read the distribution and its "
-            "movement, not the level — present-value models sit structurally "
-            "below market prices, so a negative mean upside is the norm, "
-            "not a sell signal.")
+            "Breadth gauge from the latest snapshot: each constituent's "
+            "median model value versus its price. The median headlines "
+            "because model values include negatives and single-model "
+            "blowouts that drag the mean around; the mean is shown "
+            "secondarily, labelled. Read the distribution and its "
+            "movement, not the level — present-value models sit "
+            "structurally below market prices, so a negative median "
+            "upside is the norm, not a sell signal.")
         brows = []
         for s, r in tickers.items():
             vals = [v for v in r["models"].values() if v is not None]
             if not vals or not r["price"]:
                 continue
             mean_v = statistics.mean(vals)
+            median_v = statistics.median(vals)
             brows.append({
                 "symbol": s, "name": r["name"], "sector": r["sector"],
                 "price": r["price"], "mean_model": mean_v,
-                "upside": mean_v / r["price"] - 1, "n_models": len(vals),
+                "median_model": median_v,
+                "mean_upside": mean_v / r["price"] - 1,
+                "median_upside": median_v / r["price"] - 1,
+                "n_models": len(vals),
                 "all_above": all(v > r["price"] for v in vals),
                 "all_below": all(v < r["price"] for v in vals),
                 "range_pct": (max(vals) - min(vals)) / r["price"]})
         n_cov = len(brows)
-        n_above = sum(1 for b in brows if b["upside"] > 0)
-        ups = sorted(b["upside"] for b in brows)
-        med_up = statistics.median(ups) if ups else None
-        c1, c2, c3 = st.columns(3)
+        n_med_above = sum(1 for b in brows if b["median_upside"] > 0)
+        n_mean_above = sum(1 for b in brows if b["mean_upside"] > 0)
+        med_ups = sorted(b["median_upside"] for b in brows)
+        med_up = statistics.median(med_ups) if med_ups else None
+        c1, c2, c3, c4 = st.columns(4)
         c1.metric("Constituents covered", f"{n_cov}")
-        c2.metric("Mean model above price",
-                  f"{n_above} ({100.0 * n_above / n_cov:.1f}%)" if n_cov else "N/A")
+        c2.metric("Median model above price",
+                  f"{n_med_above} ({100.0 * n_med_above / n_cov:.1f}%)"
+                  if n_cov else "N/A")
         c3.metric("Median upside",
                   f"{med_up:+.1%}" if med_up is not None else "N/A")
+        c4.metric("Mean model above price (secondary)",
+                  f"{n_mean_above} ({100.0 * n_mean_above / n_cov:.1f}%)"
+                  if n_cov else "N/A")
         fig3, ax3 = plt.subplots(figsize=(9, 3.5))
-        clipped = [max(-100.0, min(100.0, b["upside"] * 100)) for b in brows]
-        n_lo = sum(1 for b in brows if b["upside"] * 100 < -100)
-        n_hi = sum(1 for b in brows if b["upside"] * 100 > 100)
+        clipped = [max(-100.0, min(100.0, b["median_upside"] * 100))
+                   for b in brows]
+        n_lo = sum(1 for b in brows if b["median_upside"] * 100 < -100)
+        n_hi = sum(1 for b in brows if b["median_upside"] * 100 > 100)
         ax3.hist(clipped, bins=30)
-        ax3.axvline(0, color="red", linestyle="--", label="Price = mean model")
-        ax3.set_xlabel("Mean model value vs price (%)")
+        ax3.axvline(0, color="red", linestyle="--",
+                    label="Price = median model")
+        ax3.set_xlabel("Median model value vs price (%)")
         ax3.set_ylabel("Constituents")
         ax3.legend()
         ax3.grid(axis="y", alpha=0.3)
         st.pyplot(fig3)
         st.caption(f"Histogram window −100% to +100%; {n_lo} names below and "
-                   f"{n_hi} above the window are bucketed at the edges "
-                   "(extreme means come from single-model blowouts in the "
-                   "snapshot, e.g. BRK.B per-share fundamentals).")
+                   f"{n_hi} above the window are bucketed at the edges.")
         st.subheader("Sector breadth")
         sec_rows = []
         for sec in sorted({b["sector"] for b in brows}):
             ss = [b for b in brows if b["sector"] == sec]
-            su = sorted(b["upside"] for b in ss)
+            su = sorted(b["median_upside"] for b in ss)
             sec_rows.append({
                 "Sector": sec, "Names": len(ss),
                 "Median upside": f"{statistics.median(su):+.1%}",
-                "% above price": f"{100.0 * sum(1 for b in ss if b['upside'] > 0) / len(ss):.0f}%",
+                "% median above price": f"{100.0 * sum(1 for b in ss if b['median_upside'] > 0) / len(ss):.0f}%",
             })
         st.dataframe(sec_rows, width="stretch", hide_index=True)
         st.subheader("Consensus — every model on the same side of the price")
-        above = [b for b in brows if b["all_above"]]
-        below = [b for b in brows if b["all_below"]]
-        st.write(f"All models above price: **{len(above)}** names; "
+        # >= 7 models only: with fewer models "all on one side" and a
+        # tight range are far easier to achieve, so thin-coverage names
+        # would otherwise dominate both tables on coverage, not agreement.
+        elig = [b for b in brows if b["n_models"] >= 7]
+        above = [b for b in elig if b["all_above"]]
+        below = [b for b in elig if b["all_below"]]
+        st.write(f"Among the {len(elig)} names with at least 7 models "
+                 f"({n_cov - len(elig)} thinner-coverage names excluded): "
+                 f"all models above price: **{len(above)}** names; "
                  f"all models below price: **{len(below)}** names; "
-                 f"the rest ({n_cov - len(above) - len(below)}) are split.")
+                 f"the rest ({len(elig) - len(above) - len(below)}) are split.")
         def cons_table(rows, key):
             rows = sorted(rows, key=key)[:25]
             return [{"Symbol": b["symbol"], "Name": b["name"],
                      "Sector": b["sector"],
                      "Price": f"${b['price']:,.2f}",
-                     "Mean model": f"${b['mean_model']:,.2f}",
-                     "Upside": f"{b['upside']:+.1%}",
+                     "Median model": f"${b['median_model']:,.2f}",
+                     "Median upside": f"{b['median_upside']:+.1%}",
+                     "Mean upside": f"{b['mean_upside']:+.1%}",
                      "Models": b["n_models"]} for b in rows]
         if above:
-            st.write("All models above price (highest upside first)")
-            st.dataframe(cons_table(above, lambda b: -b["upside"]),
+            st.write("All models above price (highest median upside first)")
+            st.dataframe(cons_table(above, lambda b: -b["median_upside"]),
                          width="stretch", hide_index=True)
         if below:
-            st.write("All models below price (deepest downside first)")
-            st.dataframe(cons_table(below, lambda b: b["upside"]),
+            st.write("All models below price (deepest median downside first)")
+            st.dataframe(cons_table(below, lambda b: b["median_upside"]),
                          width="stretch", hide_index=True)
         st.subheader("Tightest agreement — models closest together")
-        tight = sorted(brows, key=lambda b: b["range_pct"])[:10]
+        st.caption("Names with at least 7 models only, so a narrow range "
+                   "means agreement, not thin coverage.")
+        tight = sorted(elig, key=lambda b: b["range_pct"])[:10]
         st.dataframe([{"Symbol": b["symbol"], "Name": b["name"],
                        "Price": f"${b['price']:,.2f}",
                        "Model range": f"{b['range_pct']:.1%} of price",
-                       "Mean upside": f"{b['upside']:+.1%}"} for b in tight],
+                       "Median upside": f"{b['median_upside']:+.1%}",
+                       "Models": b["n_models"]} for b in tight],
                      width="stretch", hide_index=True)
 
 

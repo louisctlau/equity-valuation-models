@@ -13,6 +13,9 @@ Category 2 models per ticker.
 
 Output: data/snapshot/latest.json (the app's only input) +
 data/snapshot/manifest.json (run metadata) + data/snapshot/runs.csv.
+Publishing is gated: only a full-universe run with >= 490 valued
+constituents overwrites the production files (atomically); subset or
+partial runs exit non-zero and leave production untouched.
 
 Usage: python scripts/sp500_build_snapshot.py [--subset N] [--force]
        [--skip-constituents]   (constituent refresh is a separate step:
@@ -21,6 +24,7 @@ Usage: python scripts/sp500_build_snapshot.py [--subset N] [--force]
 import argparse
 import csv
 import json
+import os
 import statistics
 import sys
 import time
@@ -47,6 +51,68 @@ WORK.mkdir(parents=True, exist_ok=True)
 
 SLEEP_BETWEEN = 0.5
 
+# Publish gate: production latest.json/manifest.json/history.json are
+# only overwritten by a full-universe run with at least this many
+# successfully valued constituents. A --subset run or a mass Yahoo
+# failure day must never replace the production snapshot with a
+# partial one (the daily push job's only check is the manifest date,
+# which a partial run would still satisfy).
+MIN_PUBLISH_OK = 490
+
+
+def atomic_write_text(path, text):
+    """Write via a temp file in the same directory + os.replace, so an
+    interrupted run can never leave a truncated/corrupt production
+    file behind for the app to fall back from."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def publish_refusal(subset, universe, full_universe, ok):
+    """Return a refusal message if this run must not publish, else None."""
+    if subset:
+        return (f"--subset {subset} run ({ok} valued) must not overwrite "
+                "the production snapshot")
+    if universe != full_universe:
+        return (f"universe is {universe}, expected the full "
+                f"{full_universe} constituents")
+    if ok < MIN_PUBLISH_OK:
+        return (f"only {ok} of {universe} constituents valued "
+                f"(< {MIN_PUBLISH_OK} publish floor) — likely a mass "
+                "Yahoo failure; keeping the previous production snapshot")
+    return None
+
+
+def load_history_checked(path):
+    """Load history.json, aborting loudly if it exists but is corrupt.
+
+    The old behaviour silently reset a corrupt history to empty,
+    wiping every accumulated date on the next run. History is
+    irreplaceable (past batches can't be recomputed), so a parse or
+    shape failure is fatal and leaves every production file untouched.
+    """
+    if not path.exists():
+        return {"dates": [], "tickers": {}}
+    try:
+        hist = json.loads(path.read_text())
+    except Exception as e:
+        raise SystemExit(
+            f"ABORT: {path} exists but does not parse "
+            f"({type(e).__name__}: {e}). Refusing to reset valuation "
+            "history to empty; fix or restore the file, then rerun.")
+    if (not isinstance(hist, dict)
+            or not isinstance(hist.get("dates"), list)
+            or not isinstance(hist.get("tickers"), dict)):
+        raise SystemExit(
+            f"ABORT: {path} parsed but has an unexpected shape "
+            "(expected {'dates': [...], 'tickers': {...}}). Refusing "
+            "to overwrite valuation history; inspect the file, then rerun.")
+    return hist
+
 
 def fetch_ticker(ysym):
     tk = yf.Ticker(ysym)
@@ -59,19 +125,26 @@ def fetch_ticker(ysym):
     if divs is not None and len(divs):
         div_list = [[str(d.date()), float(v)] for d, v in divs.items()]
     price = None
+    price_date = None
     try:
         hist = tk.history(period="5d")
         if hist is not None and not hist.empty:
             price = float(hist["Close"].iloc[-1])
+            # The bar's own date, not the batch date: on a holiday
+            # rerun the last close is days old and must not wear
+            # today's stamp in the manifest.
+            price_date = str(hist.index[-1].date())
     except Exception:
         pass
     if price is None:
         price = (info.get("currentPrice") or info.get("regularMarketPrice")
                  or info.get("previousClose"))
-    return inc, bs, cf, info, div_list, price
+        price_date = None
+    return inc, bs, cf, info, div_list, price, price_date
 
 
-def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob):
+def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob,
+                 price_date=None):
     fy, inc_d = L.latest_mapped(inc)
     bs_y, bs_d = L.latest_mapped(bs)
     cf_y, cf_d = L.latest_mapped(cf)
@@ -171,7 +244,8 @@ def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob):
         "ticker": meta["symbol"], "yahoo_symbol": meta["yahoo_symbol"],
         "name": meta["name"], "sector": meta["sector"],
         "sub_industry": meta["sub_industry"],
-        "price": price, "fy_end": fy, "beta": beta, "ke": ke, "rf": rf,
+        "price": price, "price_date": price_date,
+        "fy_end": fy, "beta": beta, "ke": ke, "rf": rf,
         "shares": sh, "dividend_ann": d0, "fcfe_base": fcfe_base(c),
         "assumptions": {"gordon_g": L.GORDON_G, "div_g1": div_g1,
                         "div_g1_note": div_note, "fcfe_g": fcfe_g,
@@ -201,18 +275,24 @@ def main():
     args = ap.parse_args()
 
     consts = json.loads((SP / "constituents.json").read_text())
+    full_universe = len(consts)
     if args.subset:
         consts = consts[:args.subset]
     glob = json.loads((ROOT / "assumptions" / "global.json").read_text())
     today = str(date.today())
 
+    rf, rf_source, rf_date = None, None, None
     try:
         tnx = yf.Ticker("^TNX").history(period="5d")
-        rf = float(tnx["Close"].iloc[-1]) / 100 if not tnx.empty else None
+        if not tnx.empty:
+            rf = float(tnx["Close"].iloc[-1]) / 100
+            rf_source = "^TNX"
+            rf_date = str(tnx.index[-1].date())
     except Exception:
         rf = None
     if rf is None:
         rf = glob["risk_free_fallback"]
+        rf_source = "fallback"
         print("WARN: ^TNX failed, using fallback rf", rf)
     print(f"rf={rf:.4%}  universe={len(consts)}  date={today}", flush=True)
 
@@ -226,8 +306,10 @@ def main():
         rec = None
         for attempt in range(3):
             try:
-                inc, bs, cf, info, div_list, price = fetch_ticker(meta["yahoo_symbol"])
-                rec = build_record(meta, inc, bs, cf, info, div_list, price, rf, glob)
+                inc, bs, cf, info, div_list, price, price_date = \
+                    fetch_ticker(meta["yahoo_symbol"])
+                rec = build_record(meta, inc, bs, cf, info, div_list, price,
+                                   rf, glob, price_date=price_date)
                 break
             except Exception as e:
                 print(f"  {meta['symbol']} attempt {attempt+1}: {type(e).__name__} {str(e)[:100]}", flush=True)
@@ -295,26 +377,40 @@ def main():
                   "replacement_cost"]
     coverage = {k: sum(1 for r in records.values() if r["models"].get(k) is not None)
                 for k in model_keys}
+
+    # Publish gate + history check BEFORE any production file is
+    # touched: a refused publish leaves latest/manifest/history/runs
+    # exactly as they were and exits non-zero, so the daily job
+    # reports failure instead of pushing a partial snapshot whose
+    # manifest date would pass its only check.
+    refusal = publish_refusal(args.subset, len(consts), full_universe,
+                              len(records))
+    if refusal:
+        print(f"PUBLISH REFUSED: {refusal}. Production snapshot "
+              "unchanged.", flush=True)
+        sys.exit(1)
+    hist_path = SNAP / "history.json"
+    hist = load_history_checked(hist_path)
+
+    price_dates = sorted(r["price_date"] for r in records.values()
+                         if r.get("price_date"))
     manifest = {"snapshot_date": today,
                 "snapshot_datetime":
                     datetime.now(ZoneInfo("America/Toronto")).isoformat(timespec="minutes"),
-                "rf": rf, "erp": L.ERP,
+                "rf": rf, "rf_source": rf_source, "rf_date": rf_date,
+                "price_date": price_dates[-1] if price_dates else None,
+                "price_date_min": price_dates[0] if price_dates else None,
+                "erp": L.ERP,
                 "universe": len(consts), "ok": len(records),
                 "failed": failed, "coverage": coverage}
-    (SNAP / "latest.json").write_text(json.dumps(
+    atomic_write_text(SNAP / "latest.json", json.dumps(
         {"manifest": manifest, "tickers": records}, indent=1))
-    (SNAP / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    atomic_write_text(SNAP / "manifest.json", json.dumps(manifest, indent=1))
 
     # Append today's per-ticker price/mean/median to the history file the
     # app's valuation-history chart reads. Re-running a date overwrites
-    # that date instead of duplicating it.
-    hist_path = SNAP / "history.json"
-    hist = {"dates": [], "tickers": {}}
-    if hist_path.exists():
-        try:
-            hist = json.loads(hist_path.read_text())
-        except Exception:
-            hist = {"dates": [], "tickers": {}}
+    # that date instead of duplicating it. (hist was loaded and
+    # validated above, before publishing.)
     if today not in hist["dates"]:
         hist["dates"].append(today)
     for sym, r in records.items():
@@ -324,7 +420,7 @@ def main():
             "mean": round(statistics.mean(vals), 2) if vals else None,
             "median": round(statistics.median(vals), 2) if vals else None,
             "n": len(vals)}
-    hist_path.write_text(json.dumps(hist, indent=1))
+    atomic_write_text(hist_path, json.dumps(hist, indent=1))
     runs = SNAP / "runs.csv"
     new = not runs.exists()
     with open(runs, "a", newline="") as f:
