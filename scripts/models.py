@@ -23,9 +23,15 @@ Reads:  data/raw/<TICKER>.json, data/raw/peers/<TICKER>.json,
 """
 import json
 import statistics
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Minimum ke - g spread for Gordon-type terminals. Below this the
+# 1/(ke-g) term explodes (HSY: ke 5.07%, g 5% -> $8,470 on a $180
+# stock), so the model is N/A instead of a meaningless number.
+MIN_KE_G_SPREAD = 0.02
 
 
 def _get(row, *names):
@@ -69,19 +75,32 @@ def shares_out(c):
             or c["info"].get("sharesOutstanding"))
 
 
-def annualized_dividend(c):
+def annualized_dividend(c, asof=None):
+    """Trailing-12-month dividends summed by ex-date.
+
+    Summing the last 4 payments assumes quarterly payers: it understates
+    monthly payers ~3x (Realty Income read $1.089 vs ~$3.26 true) and
+    overstates semi-annual/annual payers. Anchor defaults to the raw
+    valuation_date, else the latest dividend date.
+    """
     divs = c["raw"].get("dividends") or []
     if not divs:
         return 0.0
-    return sum(v for _, v in divs[-4:])
+    if asof is None:
+        asof = c["raw"].get("valuation_date") or max(str(d)[:10] for d, _ in divs)
+    anchor = date.fromisoformat(str(asof)[:10])
+    lo = anchor - timedelta(days=365)
+    return sum(v for d, v in divs
+               if lo < date.fromisoformat(str(d)[:10]) <= anchor)
 
 
 # ---------------------------------------------------------------- category 1
 
 def ddm_gordon(c, ke, g):
-    """V0 = D1 / (ke - g). Requires ke > g and D0 > 0."""
+    """V0 = D1 / (ke - g). N/A unless D0 > 0 and ke - g clears the
+    MIN_KE_G_SPREAD floor (near the singularity the value explodes)."""
     d0 = annualized_dividend(c)
-    if d0 <= 0 or ke <= g:
+    if d0 <= 0 or ke - g < MIN_KE_G_SPREAD:
         return None
     return d0 * (1 + g) / (ke - g)
 
@@ -117,7 +136,7 @@ def fcfe_base(c):
 def fcfe_model(c, ke, g_5y, g_terminal, shares, years=5):
     """Project FCFE years 1-5 at g_5y, Gordon terminal at g_terminal."""
     f0 = fcfe_base(c)
-    if ke <= g_terminal or shares is None or shares <= 0:
+    if ke - g_terminal < MIN_KE_G_SPREAD or shares is None or shares <= 0:
         return None
     pv, f = 0.0, f0
     for t in range(1, years + 1):

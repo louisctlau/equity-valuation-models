@@ -7,6 +7,7 @@ assumption rules for 500 names — no per-ticker files at this scale.
 """
 import statistics
 import warnings
+from datetime import date
 
 warnings.filterwarnings("ignore")
 
@@ -132,8 +133,13 @@ def cagr(first, last, intervals):
 
 
 def div_g1_rule(div_list):
-    """5y dividend CAGR clipped to [0, cap]; fallback if uncomputable."""
+    """5y dividend CAGR clipped to [0, cap]; fallback if uncomputable.
+
+    Complete calendar years only: including the in-progress year (a
+    partial sum) understates the CAGR for most of the year.
+    """
     sums = annual_dividend_sums(div_list)
+    sums.pop(str(date.today().year), None)
     years = sorted(sums.keys())
     if len(years) < 2:
         return DIV_G1_FALLBACK, "fallback: <2 dividend years"

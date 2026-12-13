@@ -35,9 +35,9 @@ warnings.filterwarnings("ignore")
 import yfinance as yf
 
 import sp500_lib as L
-from models import (book_value, cost_of_equity, ddm_gordon, ddm_two_stage,
-                    fcfe_base, fcfe_model, liquidation, replacement_cost,
-                    shares_out)
+from models import (MIN_KE_G_SPREAD, annualized_dividend, book_value,
+                    cost_of_equity, ddm_gordon, ddm_two_stage, fcfe_base,
+                    fcfe_model, liquidation, replacement_cost, shares_out)
 
 ROOT = Path(__file__).resolve().parent.parent
 SP = ROOT / "data" / "sp500"
@@ -85,12 +85,29 @@ def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob):
                 f"{label} uses {chosen}; latest column "
                 f"{sorted(m.keys())[-1]} was empty in Yahoo's feed")
     raw = {"dividends": div_list,
+           "valuation_date": str(date.today()),
            "dilutedShares": bs_d.get("Ordinary Shares Number")
                             or info.get("sharesOutstanding")}
     c = {"raw": raw, "info": info, "inc": inc_d, "bs": bs_d, "cf": cf_d}
     ke, beta = cost_of_equity(info, rf, L.ERP)
     sh = shares_out(c)
-    d0 = sum(v for _, v in div_list[-4:]) if div_list else 0.0
+    # Share-class gate: the statement share count can belong to a
+    # different class than the price (BRK.B: A-share count against the
+    # B-share price put every per-share model ~1,500x too large).
+    # Cross-check price x shares against market cap; if off by more
+    # than 2x either way, rescale shares into price-class units so the
+    # per-share models stay live and sane. Generic: catches any future
+    # dual-class mismatch, not just BRK.B.
+    share_note = None
+    mktcap = info.get("marketCap")
+    if price and sh and mktcap:
+        ratio = mktcap / (price * sh)
+        if ratio > 2 or ratio < 0.5:
+            sh = mktcap / price
+            share_note = ("shares rescaled to market cap / price "
+                          "(statement share count inconsistent with the "
+                          f"priced share class, {max(ratio, 1 / ratio):,.1f}x off)")
+    d0 = annualized_dividend(c)
 
     # Systematic assumptions.
     div_g1, div_note = L.div_g1_rule(div_list)
@@ -130,6 +147,17 @@ def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob):
     ebit = inc_d.get("EBIT") or inc_d.get("Operating Income")
     ev = info.get("enterpriseValue")
     fallbacks = list(fallbacks_pre)
+    if share_note:
+        fallbacks.append(share_note)
+    if d0 > 0 and ke - L.GORDON_G < MIN_KE_G_SPREAD:
+        fallbacks.append(
+            f"Gordon DDM N/A: ke-g spread {100 * (ke - L.GORDON_G):.2f}pp "
+            f"below the {100 * MIN_KE_G_SPREAD:.0f}pp floor")
+    if ke - L.TERMINAL_G < MIN_KE_G_SPREAD:
+        fallbacks.append(
+            f"FCFE N/A: ke-terminal-g spread "
+            f"{100 * (ke - L.TERMINAL_G):.2f}pp below the "
+            f"{100 * MIN_KE_G_SPREAD:.0f}pp floor")
     if "Total Liabilities Net Minority Interest" not in bs_d:
         fallbacks.append("liabilities via assets-minus-equity")
     if info.get("beta") is None:
