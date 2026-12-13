@@ -9,7 +9,8 @@ Category 2 — Multiplier / relative value (peer medians):
   pe_comps       Peer median trailing P/E x company TTM EPS
   pb_comps       Peer median P/B x company book value per share
   ev_ebita       Peer median EV/EBIT x company EBIT (-> EV -> equity -> /share)
-                 EBITA ~= EBIT: amortization not broken out; stated assumption.
+                 Labelled EV/EBIT in the app: EBIT is what is actually
+                 used (amortization is not broken out, so no EBITA).
 
 Category 3 — Asset-based:
   book_value     Total stockholders' equity / diluted shares
@@ -32,6 +33,11 @@ ROOT = Path(__file__).resolve().parent.parent
 # 1/(ke-g) term explodes (HSY: ke 5.07%, g 5% -> $8,470 on a $180
 # stock), so the model is N/A instead of a meaningless number.
 MIN_KE_G_SPREAD = 0.02
+
+# Sane band for Yahoo betas. Wild prints (the Dec 2026 snapshot max was
+# 3.62) flow straight into CAPM ke; a large negative beta puts ke below
+# the risk-free rate. Clip rather than trust, and let the caller note it.
+BETA_MIN, BETA_MAX = -0.5, 3.0
 
 
 def _get(row, *names):
@@ -65,8 +71,31 @@ def load_ticker_assumptions(ticker):
 
 
 def cost_of_equity(info, rf, erp):
-    beta = info.get("beta") or 1.0
+    """CAPM ke with beta clipped to [BETA_MIN, BETA_MAX].
+
+    Missing beta defaults to 1.0 (caller notes it); a genuine 0.0 beta
+    is kept as 0.0, not silently replaced by 1.0. Returns (ke, beta)
+    where beta is the clipped value actually used, so the caller can
+    note when clipping changed it."""
+    raw = info.get("beta")
+    beta = 1.0 if raw is None else max(BETA_MIN, min(BETA_MAX, float(raw)))
     return rf + beta * erp, beta
+
+
+def rescale_shares(price, shares, mktcap):
+    """Share-class gate: cross-check price x shares against market cap.
+
+    The statement share count can belong to a different class than the
+    price (BRK.B: A-share count against the B-share price put every
+    per-share model ~1,500x too large). If price x shares is off from
+    market cap by more than 2x either way, rescale shares into
+    price-class units (mktcap / price). Returns (shares, ratio) where
+    ratio is mktcap / (price x shares) when rescaled, else None."""
+    if price and shares and mktcap:
+        ratio = mktcap / (price * shares)
+        if ratio > 2 or ratio < 0.5:
+            return mktcap / price, ratio
+    return shares, None
 
 
 def shares_out(c):
@@ -120,23 +149,42 @@ def ddm_two_stage(c, ke, g1, g2, years=5):
     return pv
 
 
+def fcfe_components(c):
+    """Raw FCFE inputs, None where the statement row is missing.
+
+    capex is the signed cash-flow row (negative outflow); dwc is the
+    signed cash impact of the working-capital change."""
+    return {
+        "ni": _get(c["inc"], "Net Income"),
+        "da": _get(c["cf"], "Depreciation And Amortization",
+                   "Depreciation Amortization Depletion"),
+        "capex": _get(c["cf"], "Capital Expenditure"),
+        "dwc": _get(c["cf"], "Change In Working Capital"),
+        "issued": _get(c["cf"], "Issuance Of Debt", "Long Term Debt Issued",
+                       "Net Issuance Of Debt"),
+        "repaid": _get(c["cf"], "Repayment Of Debt",
+                       "Long Term Debt Payments"),
+    }
+
+
 def fcfe_base(c):
-    """FCFE0 = NI + D&A + capex_row(neg) + wc_change_row + net borrowing."""
-    ni = _get(c["inc"], "Net Income") or 0
-    da = _get(c["cf"], "Depreciation And Amortization",
-              "Depreciation Amortization Depletion") or 0
-    capex = _get(c["cf"], "Capital Expenditure") or 0          # negative outflow
-    dwc = _get(c["cf"], "Change In Working Capital") or 0      # cash impact
-    issued = _get(c["cf"], "Issuance Of Debt", "Long Term Debt Issued",
-                  "Net Issuance Of Debt") or 0
-    repaid = _get(c["cf"], "Repayment Of Debt", "Long Term Debt Payments") or 0
-    return ni + da + capex + dwc + issued + repaid
+    """FCFE0 = NI + D&A + capex_row(neg) + wc_change_row + net borrowing.
+
+    A single missing component defaults to 0 (the builder notes each
+    one), but if capex, D&A and the working-capital change are ALL
+    missing the base is just net income plus borrowing — a fabricated
+    FCFE — so it is None (model N/A) instead."""
+    k = fcfe_components(c)
+    if k["da"] is None and k["capex"] is None and k["dwc"] is None:
+        return None
+    return sum(v or 0 for v in k.values())
 
 
 def fcfe_model(c, ke, g_5y, g_terminal, shares, years=5):
     """Project FCFE years 1-5 at g_5y, Gordon terminal at g_terminal."""
     f0 = fcfe_base(c)
-    if ke - g_terminal < MIN_KE_G_SPREAD or shares is None or shares <= 0:
+    if (f0 is None or ke - g_terminal < MIN_KE_G_SPREAD
+            or shares is None or shares <= 0):
         return None
     pv, f = 0.0, f0
     for t in range(1, years + 1):
@@ -185,7 +233,8 @@ def pb_comps(c, ticker, shares):
 
 def ev_ebita(c, ticker, shares):
     """Peer median EV/EBIT x company EBIT -> EV -> equity/share.
-    EBITA ~= EBIT (amortization not disclosed separately)."""
+    (Key stays ev_ebita for snapshot compatibility; the app labels it
+    EV/EBIT because EBIT is the actual input.)"""
     med = peer_median(ticker, "ev_ebit")
     ebit = _get(c["inc"], "EBIT", "Operating Income")
     if med is None or ebit is None or ebit <= 0 or not shares:

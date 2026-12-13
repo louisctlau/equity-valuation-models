@@ -8,11 +8,13 @@ batch pushed to the repo shows up without a Streamlit redeploy), with
 the bundled local file as fallback when the fetch fails or is offline.
 9 models, 3 families (same engine as the 6-ticker study):
   1a Gordon DDM, 1b two-stage DDM, 1c FCFE model,
-  2a P/E comps, 2b P/B comps, 2c EV/EBITA (sector medians, not hand peers),
+  2a P/E comps, 2b P/B comps, 2c EV/EBIT (sector medians, not hand peers;
+  EBIT is the actual input, so no EBITA label),
   3a book value, 3b liquidation, 3c replacement cost.
 Sensitivity grids are computed live from the snapshot's stored inputs.
 """
 import json
+import math
 import statistics
 import urllib.request
 from collections import Counter
@@ -21,6 +23,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import matplotlib.pyplot as plt
+import pandas as pd
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parent
@@ -41,7 +44,7 @@ MODEL_ROWS = [
     ("1c. FCFE model", "Present value", "fcfe"),
     ("2a. P/E comps", "Multiples / relative", "pe_comps"),
     ("2b. P/B comps", "Multiples / relative", "pb_comps"),
-    ("2c. EV/EBITA", "Multiples / relative", "ev_ebita"),
+    ("2c. EV/EBIT", "Multiples / relative", "ev_ebita"),
     ("3a. Book value", "Asset-based", "book_value"),
     ("3b. Liquidation", "Asset-based", "liquidation"),
     ("3c. Replacement cost", "Asset-based", "replacement_cost"),
@@ -62,25 +65,125 @@ MODEL_MARKERS = {
 }
 
 
-def _load_json_remote_first(url, local_path):
+# --- snapshot schema -------------------------------------------------
+# The app reads latest.json/history.json with direct key access, so a
+# renamed key in the builder would degrade the page to a sea of "n/a"
+# (or a KeyError) with no hint why. Validate the shape on load and
+# name what's missing. Required = keys the app dereferences; fields
+# older batches legitimately lack (rf_source, price_date, coverage,
+# per-record price_date/model_version) stay optional.
+MANIFEST_REQUIRED = ("snapshot_date", "rf", "erp", "universe", "ok",
+                     "failed")
+RECORD_REQUIRED = ("name", "sector", "sub_industry", "price", "fy_end",
+                   "beta", "ke", "shares", "dividend_ann", "fcfe_base",
+                   "assumptions", "models", "notes", "fallbacks")
+ASSUMPTION_REQUIRED = ("gordon_g", "fcfe_g", "terminal_g")
+MODEL_KEYS = tuple(key for _label, _cat, key in MODEL_ROWS)
+
+
+def validate_snapshot(data):
+    """Return schema problems with a latest.json payload ([] = usable)."""
+    if not isinstance(data, dict):
+        return ["top level is not an object"]
+    problems = []
+    for key in ("manifest", "tickers"):
+        if key not in data:
+            problems.append(f"missing top-level key '{key}'")
+    if problems:
+        return problems
+    man, tickers = data["manifest"], data["tickers"]
+    if not isinstance(man, dict):
+        problems.append("'manifest' is not an object")
+    else:
+        for key in MANIFEST_REQUIRED:
+            if key not in man:
+                problems.append(f"manifest missing '{key}'")
+        if "failed" in man and not isinstance(man["failed"], list):
+            problems.append("manifest 'failed' is not a list")
+    if not isinstance(tickers, dict) or not tickers:
+        problems.append("'tickers' is not a non-empty object")
+        return problems
+    bad = 0
+    for sym, r in tickers.items():
+        if not isinstance(r, dict):
+            problems.append(f"{sym}: record is not an object")
+            bad += 1
+        else:
+            for key in RECORD_REQUIRED:
+                if key not in r:
+                    problems.append(f"{sym}: record missing '{key}'")
+                    bad += 1
+            models = r.get("models")
+            if isinstance(models, dict):
+                for key in MODEL_KEYS:
+                    if key not in models:
+                        problems.append(f"{sym}: models missing '{key}'")
+                        bad += 1
+            elif "models" in r:
+                problems.append(f"{sym}: 'models' is not an object")
+                bad += 1
+            assum = r.get("assumptions")
+            if isinstance(assum, dict):
+                for key in ASSUMPTION_REQUIRED:
+                    if key not in assum:
+                        problems.append(
+                            f"{sym}: assumptions missing '{key}'")
+                        bad += 1
+        if bad >= 10:
+            problems.append("... (further record problems omitted)")
+            break
+    return problems
+
+
+def validate_history(data):
+    """Return schema problems with a history.json payload ([] = usable)."""
+    if not isinstance(data, dict):
+        return ["top level is not an object"]
+    problems = []
+    if not isinstance(data.get("dates"), list):
+        problems.append("'dates' missing or not a list")
+    if not isinstance(data.get("tickers"), dict):
+        problems.append("'tickers' missing or not an object")
+    if problems:
+        return problems
+    for sym, per_date in data["tickers"].items():
+        if not isinstance(per_date, dict):
+            problems.append(f"{sym}: history is not an object")
+            break
+        entry = next(iter(per_date.values()), None)
+        if entry is not None and not isinstance(entry, dict):
+            problems.append(f"{sym}: history entry is not an object")
+            break
+    return problems
+
+
+def _load_json_remote_first(url, local_path, validate):
     """Fetch a snapshot JSON from its raw GitHub URL; fall back to the
-    bundled local file on any failure (offline, timeout, bad payload).
-    Returns (data, source) where source is "GitHub" or "bundled local
-    fallback", so the caption can say where the numbers came from
-    instead of silently serving the bundled copy. (None, None) only
-    when both sources fail / are unusable."""
+    bundled local file on any failure (offline, timeout, bad payload,
+    schema mismatch). Returns (data, source, problems): source is
+    "GitHub" or "bundled local fallback" so the caption can say where
+    the numbers came from. (None, None, problems) when neither source
+    yields a schema-valid payload, with problems naming what failed."""
+    problems = []
     try:
         with urllib.request.urlopen(url, timeout=10) as resp:
             data = json.load(resp)
-        if isinstance(data, dict) and data:
-            return data, "GitHub"
-    except Exception:
-        pass
+        probs = validate(data)
+        if not probs:
+            return data, "GitHub", []
+        problems.append("GitHub copy: " + "; ".join(probs))
+    except Exception as e:
+        problems.append(f"GitHub copy: {type(e).__name__}: {e}")
     try:
         with open(local_path) as f:
-            return json.load(f), "bundled local fallback"
-    except Exception:
-        return None, None
+            data = json.load(f)
+        probs = validate(data)
+        if not probs:
+            return data, "bundled local fallback", []
+        problems.append("bundled local copy: " + "; ".join(probs))
+    except Exception as e:
+        problems.append(f"bundled local copy: {type(e).__name__}: {e}")
+    return None, None, problems
 
 
 @st.cache_data(ttl=3600)
@@ -88,20 +191,16 @@ def load_snapshot():
     # ttl=3600 is what makes the remote fetch live: without it the cache
     # would hold the first-loaded batch for the app's whole lifetime and a
     # new push still would not show until a reboot.
-    data, source = _load_json_remote_first(SNAP_URL, SNAP)
-    if data is None:
-        raise RuntimeError("Could not load snapshot from GitHub or local file")
-    return data, source
+    return _load_json_remote_first(SNAP_URL, SNAP, validate_snapshot)
 
 
 @st.cache_data(ttl=3600)
 def load_history():
-    data, _source = _load_json_remote_first(HIST_URL, HIST)
-    return data
+    return _load_json_remote_first(HIST_URL, HIST, validate_history)
 
 
 
-def gordon_grid(d0, ke, g0):
+def gordon_grid(d0, ke):
     """V0 = D0*(1+g)/(ke-g) over ke ±2pp x g in {1..5%}."""
     kes = [ke + d for d in (-0.02, -0.01, -0.005, 0.0, 0.005, 0.01, 0.02)]
     gs = [0.01, 0.02, 0.03, 0.04, 0.05]
@@ -114,7 +213,7 @@ def gordon_grid(d0, ke, g0):
     return rows
 
 
-def fcfe_grid(f0, sh, ke, g_term0, g5):
+def fcfe_grid(f0, sh, ke, g5):
     """Project 5y at g5, Gordon terminal over ke x terminal-g grid."""
     kes = [ke + d for d in (-0.02, -0.01, -0.005, 0.0, 0.005, 0.01, 0.02)]
     gts = [0.015, 0.02, 0.0275, 0.035, 0.04]
@@ -206,14 +305,50 @@ def price_date_label(man):
     return f"prices as of {latest}"
 
 
+def _upside_css(v):
+    """Green above price / red below, font colour only so it reads on
+    both light and dark themes."""
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return ""
+    if v > 0:
+        return "color: #1a9850; font-weight: 600"
+    if v < 0:
+        return "color: #d73027; font-weight: 600"
+    return ""
+
+
+def _style_upside(df, cols):
+    return df.style.map(_upside_css, subset=cols)
+
+
+def _grid_frame(rows, base_row, base_col):
+    """Sensitivity grid as a styled DataFrame with the base-case cell
+    (current ke row x current growth column) highlighted."""
+    df = pd.DataFrame(rows).T
+    styler = df.style.format("${:,.2f}", na_rep="N/A")
+    if base_row in df.index and base_col in df.columns:
+        styler = styler.set_properties(
+            subset=pd.IndexSlice[base_row, base_col],
+            **{"background-color": "#ffe08a", "color": "#000000",
+               "font-weight": "700",
+               "border": "2px solid #b58900"})
+    return styler
+
+
 def main():
     st.set_page_config(page_title="S&P 500 - Equity Valuation: 9 Models", layout="wide")
     # Sidebar nav is hidden: the app is a single-page lookup, and the
     # changelog page is reached via the link under the title (USMS pattern).
     st.markdown("<style>[data-testid='stSidebarNav']{display:none;}</style>",
                 unsafe_allow_html=True)
-    data, data_source = load_snapshot()
-    hist = load_history()
+    data, data_source, snap_problems = load_snapshot()
+    if data is None:
+        st.title("S&P 500 - Equity Valuation: 9 Models")
+        st.error("Snapshot failed schema validation — refusing to render "
+                 "a page of n/a values. Problems: "
+                 + " | ".join(snap_problems))
+        st.stop()
+    hist, _hist_source, hist_problems = load_history()
     man, tickers = data["manifest"], data["tickers"]
 
     st.title("S&P 500 - Equity Valuation: 9 Models")
@@ -257,23 +392,35 @@ def main():
         c2.metric("Sector", r["sector"])
         c3.metric("Cost of equity", f"{r['ke']:.2%}")
         c4.metric("Statements FY end", r["fy_end"])
+        shares_txt = (f"{r['shares']/1e9:.2f}B" if r["shares"] else "N/A")
+        fcfe_txt = (f"${r['fcfe_base']/1e9:.1f}B"
+                    if r["fcfe_base"] is not None else "N/A")
         st.write(
             f"{r['sub_industry']} · β {r['beta']:.2f} · annual dividend "
-            f"${r['dividend_ann']:.2f} · shares {r['shares']/1e9:.2f}B · "
-            f"FCFE base ${r['fcfe_base']/1e9:.1f}B"
+            f"${r['dividend_ann']:.2f} · shares {shares_txt} · "
+            f"FCFE base {fcfe_txt}"
         )
 
         st.subheader("Model values (US$/share)")
+        # Numeric cells (formatted via column_config) so the columns
+        # sort by value, not lexicographically by "$1,234.56" string.
         rows = []
         for label, cat, key in MODEL_ROWS:
             v = r["models"].get(key)
             rows.append({
-                "Model": label, "Category": cat,
-                "Value": f"${v:,.2f}" if v is not None else "N/A",
-                "vs price": (f"{(v/price-1):+.1%}" if (v is not None and price)
-                             else "—"),
+                "Model": label, "Category": cat, "Value": v,
+                "vs price %": ((v / price - 1) * 100
+                               if (v is not None and price) else None),
             })
-        st.dataframe(rows, width="stretch", hide_index=True)
+        st.dataframe(
+            _style_upside(pd.DataFrame(rows), ["vs price %"]),
+            width="stretch", hide_index=True,
+            column_config={
+                "Value": st.column_config.NumberColumn(
+                    "Value", format="$%,.2f"),
+                "vs price %": st.column_config.NumberColumn(
+                    "vs price", format="%+.1f%%"),
+            })
 
         vals = [(label, key, r["models"][key]) for label, _, key in MODEL_ROWS
                 if r["models"].get(key) is not None]
@@ -308,6 +455,7 @@ def main():
             ax.legend()
             ax.grid(axis="x", alpha=0.3)
             st.pyplot(fig)
+            plt.close(fig)
             if mode_v is None:
                 st.caption("Mode: none — no two models round to the same whole dollar.")
 
@@ -324,61 +472,129 @@ def main():
         a = r["assumptions"]
         if r["dividend_ann"] > 0:
             st.write("Gordon DDM — value vs cost of equity and dividend growth")
-            st.dataframe(gordon_grid(r["dividend_ann"], r["ke"], a["gordon_g"]),
-                         width="stretch")
+            base_col = f"g={min((0.01, 0.02, 0.03, 0.04, 0.05), key=lambda g: abs(g - a['gordon_g'])):.0%}"
+            st.dataframe(
+                _grid_frame(gordon_grid(r["dividend_ann"], r["ke"]),
+                            f"ke={r['ke']:.2%}", base_col),
+                width="stretch")
+            st.caption(f"Highlighted cell is the base case "
+                       f"(ke={r['ke']:.2%}, {base_col}).")
         if r["fcfe_base"] is not None and r["shares"]:
             st.write("FCFE model — value vs cost of equity and terminal growth "
                      f"(5y growth {a['fcfe_g']:.1%})")
-            st.dataframe(fcfe_grid(r["fcfe_base"], r["shares"], r["ke"],
-                                   a["terminal_g"], a["fcfe_g"]),
-                         width="stretch")
+            base_col = f"gt={min((0.015, 0.02, 0.0275, 0.035, 0.04), key=lambda g: abs(g - a['terminal_g'])):.2%}"
+            st.dataframe(
+                _grid_frame(fcfe_grid(r["fcfe_base"], r["shares"], r["ke"],
+                                      a["fcfe_g"]),
+                            f"ke={r['ke']:.2%}", base_col),
+                width="stretch")
+            st.caption(f"Highlighted cell is the base case "
+                       f"(ke={r['ke']:.2%}, {base_col}).")
 
+        if hist is None and hist_problems:
+            st.warning("Valuation history unavailable — history.json "
+                       "failed schema validation: "
+                       + " | ".join(hist_problems))
         if hist is not None and sym in hist["tickers"]:
             st.subheader("Valuation history")
             hd = hist["tickers"][sym]
             hdates = [d for d in hist["dates"] if d in hd]
-            hrows = [{"Date": d,
-                      "Price": f"${hd[d]['price']:,.2f}" if hd[d]["price"] else "N/A",
-                      "Mean model": f"${hd[d]['mean']:,.2f}" if hd[d]["mean"] else "N/A",
-                      "Median model": f"${hd[d]['median']:,.2f}" if hd[d]["median"] else "N/A",
-                      "Models": hd[d]["n"]} for d in hdates]
+            hrows = [{"Date": d, "Price": hd[d].get("price"),
+                      "Mean model": hd[d].get("mean"),
+                      "Median model": hd[d].get("median"),
+                      "Models": hd[d].get("n")} for d in hdates]
             if len(hdates) >= 2:
                 fig2, ax2 = plt.subplots(figsize=(10, 3.8))
                 xs = list(range(len(hdates)))
-                pr = [hd[d]["price"] for d in hdates]
-                mn = [hd[d]["mean"] for d in hdates]
-                md = [hd[d]["median"] for d in hdates]
-                if all(v is not None for v in pr):
-                    ax2.plot(xs, pr, color="red", linestyle="--", marker="o",
-                             label="Price")
-                if all(v is not None for v in mn):
-                    ax2.plot(xs, mn, color="black", marker="o",
-                             label="Mean model value")
-                if all(v is not None for v in md):
-                    ax2.plot(xs, md, color="navy", linestyle="-.", marker="o",
-                             label="Median model value")
+                # Break the lines where batches are >10 days apart
+                # (a multi-week outage must not draw as a smooth move)
+                # and where a value is missing, instead of dropping
+                # the whole series for one None.
+                parsed = [datetime.strptime(d, "%Y-%m-%d") for d in hdates]
+                gap_after = {i for i in range(len(hdates) - 1)
+                             if (parsed[i + 1] - parsed[i]).days > 10}
+
+                def series(key):
+                    out = []
+                    for i, d in enumerate(hdates):
+                        v = hd[d].get(key)
+                        out.append(v if v is not None else math.nan)
+                        if i in gap_after:
+                            out.append(math.nan)
+                    return out
+
+                xs_gapped = []
+                for i in xs:
+                    xs_gapped.append(i)
+                    if i in gap_after:
+                        xs_gapped.append(i + 0.5)
+                pr, mn, md = series("price"), series("mean"), series("median")
+                ax2.plot(xs_gapped, pr, color="red", linestyle="--",
+                         marker="o", label="Price")
+                ax2.plot(xs_gapped, mn, color="black", marker="o",
+                         label="Mean model value")
+                ax2.plot(xs_gapped, md, color="navy", linestyle="-.",
+                         marker="o", label="Median model value")
+                # Poisoned pre-fix points (BRK.B mean ~$531k on
+                # 2026-12-11) flatten the chart; history is left as
+                # computed, so when points lie beyond +/-10x the
+                # latest price, scale the axis to the in-band points
+                # and caption how many sit off-scale. (A fixed
+                # 0.1x-price floor would clip legitimate low medians:
+                # NVDA's median model value is ~$11 on a $128 stock.)
+                latest_price = next(
+                    (hd[d]["price"] for d in reversed(hdates)
+                     if hd[d].get("price")), None)
+                off_scale = 0
+                if latest_price:
+                    band = 10 * latest_price
+                    in_band = [v for s in (pr, mn, md) for v in s
+                               if not math.isnan(v) and -band <= v <= band]
+                    off_scale = sum(
+                        1 for s in (pr, mn, md) for v in s
+                        if not math.isnan(v) and not -band <= v <= band)
+                    if off_scale and in_band:
+                        lo, hi = min(in_band), max(in_band)
+                        pad = 0.05 * (hi - lo) or 1.0
+                        ax2.set_ylim(lo - pad, hi + pad)
                 # Every date gets a label, in short "Oct 25" form, set
                 # vertically. The old 45 deg labels crowded past ~20 dates
                 # (26 by late Nov) and a two-row stagger only doubles the
                 # headroom; vertical labels keep every tick labelled and
-                # readable as history grows past 30, 60, 70 dates. Type
-                # steps down to 7pt past 70 dates (clean to ~80, about
-                # mid-Feb 2027 at the daily cadence); past ~80 the labels
-                # start to touch again and the type must shrink further.
-                # A taller figure and a fixed bottom margin leave room for
-                # the label column (no tight_layout — it would recompute
-                # the margin and clip the labels).
+                # readable as history grows past 30, 60, 70 dates. Every
+                # date stays labelled; type steps down as points accrue
+                # (8pt to 70 dates, 7pt to 110, 6pt to 160, 5pt beyond)
+                # so the label column degrades gracefully instead of
+                # skipping dates. A taller figure and a fixed bottom
+                # margin leave room for the label column (no
+                # tight_layout — it would recompute the margin and clip
+                # the labels).
+                n_h = len(hdates)
+                label_fs = (8 if n_h <= 70 else 7 if n_h <= 110
+                            else 6 if n_h <= 160 else 5)
                 ax2.set_xticks(xs)
                 ax2.set_xticklabels(
                     [datetime.strptime(d, "%Y-%m-%d").strftime("%b %d")
                      for d in hdates], rotation=90, ha="center", va="top",
-                    fontsize=8 if len(hdates) <= 70 else 7)
+                    fontsize=label_fs)
                 fig2.subplots_adjust(bottom=0.26)
                 ax2.set_ylabel("US$/share")
                 ax2.legend()
                 ax2.grid(axis="y", alpha=0.3)
                 st.pyplot(fig2)
-            st.dataframe(hrows, width="stretch", hide_index=True)
+                plt.close(fig2)
+                if off_scale:
+                    st.caption(
+                        f"{off_scale} history point(s) lie beyond "
+                        f"+/-10x the latest price (${latest_price:,.2f}) "
+                        "and are off-scale; pre-fix values are left as "
+                        "computed — see the table below for the actual "
+                        "numbers.")
+            st.dataframe(
+                hrows, width="stretch", hide_index=True,
+                column_config={
+                    c: st.column_config.NumberColumn(c, format="$%,.2f")
+                    for c in ("Price", "Mean model", "Median model")})
             st.caption("History starts 2026-10-25 and grows with each daily "
                        "batch; it tracks the snapshot's own model values, not "
                        "revised fundamentals.")
@@ -394,7 +610,11 @@ def main():
         with st.expander("Methodology, assumptions and limitations"):
             st.write(
                 "- Present-value models discount at CAPM cost of equity "
-                "(live β, live ^TNX, ERP 4.5%). Gordon g is capped at 5%; "
+                "(live β clipped to [-0.5, 3.0], live ^TNX, ERP 4.5%). "
+                "FCFE is N/A when D&A, capex and the working-capital "
+                "change are all missing from the cash-flow statement; "
+                "single missing components default to 0 and are noted. "
+                "Gordon g is capped at 5%; "
                 "two-stage DDM uses a 5-year dividend CAGR (clipped to 18%) "
                 "then 3% stable; FCFE projects 5 years at a 5-year FCFE CAGR "
                 "(clipped to 20%) then 2.75% terminal. Fallbacks: 5% dividend "
@@ -412,7 +632,9 @@ def main():
                 "EV/EBIT of the company's own GICS sector, computed from this "
                 "same snapshot (index-wide median if a sector has fewer than "
                 "5 valid names). P/B is N/A when equity is ≤ 0; P/E is N/A "
-                "when EPS ≤ 0; EV/EBITA is N/A when EBIT ≤ 0.\n"
+                "when EPS ≤ 0; EV/EBIT is N/A when EBIT ≤ 0 (EBIT is the "
+                "actual input — amortization is not broken out, so the "
+                "model is not labelled EBITA).\n"
                 "- Asset-based models use the study's liquidation recovery "
                 "schedule (cash 100%, receivables 85%, inventory 55%, PPE 50%, "
                 "goodwill/intangibles 0%) and replacement multiples "
@@ -486,6 +708,7 @@ def main():
         ax3.legend()
         ax3.grid(axis="y", alpha=0.3)
         st.pyplot(fig3)
+        plt.close(fig3)
         st.caption(f"Histogram window −100% to +100%; {n_lo} names below and "
                    f"{n_hi} above the window are bucketed at the edges.")
         st.subheader("Sector breadth")
@@ -495,10 +718,19 @@ def main():
             su = sorted(b["median_upside"] for b in ss)
             sec_rows.append({
                 "Sector": sec, "Names": len(ss),
-                "Median upside": f"{statistics.median(su):+.1%}",
-                "% median above price": f"{100.0 * sum(1 for b in ss if b['median_upside'] > 0) / len(ss):.0f}%",
+                "Median upside %": statistics.median(su) * 100,
+                "% median above price":
+                    100.0 * sum(1 for b in ss
+                                if b["median_upside"] > 0) / len(ss),
             })
-        st.dataframe(sec_rows, width="stretch", hide_index=True)
+        st.dataframe(
+            _style_upside(pd.DataFrame(sec_rows), ["Median upside %"]),
+            width="stretch", hide_index=True,
+            column_config={
+                "Median upside %": st.column_config.NumberColumn(
+                    "Median upside", format="%+.1f%%"),
+                "% median above price": st.column_config.NumberColumn(
+                    format="%.0f%%")})
         st.subheader("Consensus — every model on the same side of the price")
         # >= 7 models only: with fewer models "all on one side" and a
         # tight range are far easier to achieve, so thin-coverage names
@@ -513,31 +745,54 @@ def main():
                  f"the rest ({len(elig) - len(above) - len(below)}) are split.")
         def cons_table(rows, key):
             rows = sorted(rows, key=key)[:25]
-            return [{"Symbol": b["symbol"], "Name": b["name"],
-                     "Sector": b["sector"],
-                     "Price": f"${b['price']:,.2f}",
-                     "Median model": f"${b['median_model']:,.2f}",
-                     "Median upside": f"{b['median_upside']:+.1%}",
-                     "Mean upside": f"{b['mean_upside']:+.1%}",
-                     "Models": b["n_models"]} for b in rows]
+            return pd.DataFrame([{
+                "Symbol": b["symbol"], "Name": b["name"],
+                "Sector": b["sector"], "Price": b["price"],
+                "Median model": b["median_model"],
+                "Median upside %": b["median_upside"] * 100,
+                "Mean upside %": b["mean_upside"] * 100,
+                "Models": b["n_models"]} for b in rows])
+
+        cons_config = {
+            "Price": st.column_config.NumberColumn(format="$%,.2f"),
+            "Median model": st.column_config.NumberColumn(format="$%,.2f"),
+            "Median upside %": st.column_config.NumberColumn(
+                "Median upside", format="%+.1f%%"),
+            "Mean upside %": st.column_config.NumberColumn(
+                "Mean upside", format="%+.1f%%")}
         if above:
             st.write("All models above price (highest median upside first)")
-            st.dataframe(cons_table(above, lambda b: -b["median_upside"]),
-                         width="stretch", hide_index=True)
+            st.dataframe(
+                _style_upside(cons_table(above, lambda b: -b["median_upside"]),
+                              ["Median upside %", "Mean upside %"]),
+                width="stretch", hide_index=True,
+                column_config=cons_config)
         if below:
             st.write("All models below price (deepest median downside first)")
-            st.dataframe(cons_table(below, lambda b: b["median_upside"]),
-                         width="stretch", hide_index=True)
+            st.dataframe(
+                _style_upside(cons_table(below, lambda b: b["median_upside"]),
+                              ["Median upside %", "Mean upside %"]),
+                width="stretch", hide_index=True,
+                column_config=cons_config)
         st.subheader("Tightest agreement — models closest together")
         st.caption("Names with at least 7 models only, so a narrow range "
                    "means agreement, not thin coverage.")
         tight = sorted(elig, key=lambda b: b["range_pct"])[:10]
-        st.dataframe([{"Symbol": b["symbol"], "Name": b["name"],
-                       "Price": f"${b['price']:,.2f}",
-                       "Model range": f"{b['range_pct']:.1%} of price",
-                       "Median upside": f"{b['median_upside']:+.1%}",
-                       "Models": b["n_models"]} for b in tight],
-                     width="stretch", hide_index=True)
+        st.dataframe(
+            _style_upside(pd.DataFrame([{
+                "Symbol": b["symbol"], "Name": b["name"],
+                "Price": b["price"],
+                "Model range % of price": b["range_pct"] * 100,
+                "Median upside %": b["median_upside"] * 100,
+                "Models": b["n_models"]} for b in tight]),
+                ["Median upside %"]),
+            width="stretch", hide_index=True,
+            column_config={
+                "Price": st.column_config.NumberColumn(format="$%,.2f"),
+                "Model range % of price": st.column_config.NumberColumn(
+                    "Model range", format="%.1f%% of price"),
+                "Median upside %": st.column_config.NumberColumn(
+                    "Median upside", format="%+.1f%%")})
 
 
 if __name__ == "__main__":

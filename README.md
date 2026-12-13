@@ -23,10 +23,10 @@ sensitivity grids.
   app, because year-ends differ and rollovers move outputs a lot (MU's
   FY2026 statements landed between the study and the first snapshot).
 - **Relative-model anchor:** with hand-picked peers dropped, the P/E, P/B
-  and EV/EBITA medians are the company's own GICS sector median,
+  and EV/EBIT medians are the company's own GICS sector median,
   computed from the same snapshot (index-wide median if a sector has
   fewer than 5 valid names). P/B is N/A when equity ≤ 0, P/E when EPS
-  ≤ 0, EV/EBITA when EBIT ≤ 0.
+  ≤ 0, EV/EBIT when EBIT ≤ 0.
 - **Assumptions at scale:** no per-ticker files — Gordon g 5% for all,
   dividend growth = 5-year dividend CAGR (clipped to 18%, 5% fallback),
   FCFE growth = 5-year FCFE CAGR (clipped to 20%, 8% fallback), stable
@@ -53,8 +53,9 @@ sensitivity grids.
 **2. Multiplier / relative value** (peer medians)
 - **2a. P/E comps** — median peer trailing P/E × TTM EPS
 - **2b. P/B comps** — median peer P/B × book value per share
-- **2c. EV/EBITA** — median peer EV/EBIT × company EBIT (≈ EBITA, amortization
-  undisclosed) → EV → equity → per share
+- **2c. EV/EBIT** — median sector EV/EBIT × company EBIT → EV → equity
+  → per share (labelled EV/EBIT, not EBITA: amortization is not broken
+  out, so EBIT is the actual input)
 
 **3. Asset-based**
 - **3a. Book value** — statement equity / diluted shares
@@ -131,6 +132,6 @@ equity-valuation-models/
 │   └── charts/           # valuation-range triangulation chart
 └── scripts/
     ├── fetch_data.py     # yfinance pull
-    ├── models.py         # the 9 valuation engines
+    ├── models_v2.py      # the 9 valuation engines
     └── run_all.py        # valuations → CSV, report, chart
 ```

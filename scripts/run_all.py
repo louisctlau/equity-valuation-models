@@ -13,7 +13,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from models import value_ticker, load_global
+from models_v2 import value_ticker, load_global
 
 ROOT = Path(__file__).resolve().parent.parent
 TICKERS = ["NVDA", "AMD", "MU", "AAPL", "META", "GOOG"]
@@ -24,7 +24,7 @@ MODEL_LABELS = [
     ("fcfe", "1c. FCFE model"),
     ("pe_comps", "2a. P/E comps"),
     ("pb_comps", "2b. P/B comps"),
-    ("ev_ebita", "2c. EV/EBITA"),
+    ("ev_ebita", "2c. EV/EBIT"),
     ("book_value", "3a. Book value"),
     ("liquidation", "3b. Liquidation"),
     ("replacement_cost", "3c. Replacement cost"),
@@ -104,7 +104,7 @@ def main():
              "ad platforms).")
     L.append("- **2b. P/B comps:** median peer P/B × book value per share "
              "(statement equity / diluted shares).")
-    L.append("- **2c. EV/EBITA:** median peer EV/EBIT × company EBIT "
+    L.append("- **2c. EV/EBIT:** median peer EV/EBIT × company EBIT "
              "(**assumption:** EBITA ≈ EBIT — amortization not disclosed "
              "separately), then equity = EV − debt + cash, per share.\n")
     L.append("**Stated caveats:** MU's TTM EPS ($44.19) is a cyclical peak — "

@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import yfinance as yf  # noqa: E402
 
-from models import (  # noqa: E402
+from models_v2 import (  # noqa: E402
     book_value, cost_of_equity, ddm_gordon, ddm_two_stage, fcfe_base,
     fcfe_model, liquidation, replacement_cost, shares_out,
 )

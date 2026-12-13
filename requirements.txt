@@ -1,4 +1,10 @@
-streamlit>=1.47
-matplotlib
-yfinance
-pandas
+# Floors/ceilings bracket the tested versions (streamlit 1.66,
+# matplotlib 3.11, yfinance 1.7, pandas 3.1) so a major release can't
+# break the live app or the daily batch on redeploy.
+streamlit>=1.47,<2
+matplotlib>=3.8,<4
+yfinance>=1.0,<2
+pandas>=2.2,<4
+# Constituent fetch (scripts/sp500_fetch_constituents.py) only:
+requests>=2.31,<3
+lxml>=4.9,<7

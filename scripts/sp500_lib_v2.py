@@ -1,9 +1,9 @@
 """Shared helpers for the S&P 500 valuation pipeline.
 
 Maps current yfinance statement labels onto the engine names in
-scripts/models.py (the study's raw files used an older yfinance label
-style; the engine itself is untouched). Also holds the systematic
-assumption rules for 500 names — no per-ticker files at this scale.
+scripts/models_v2.py (the study's raw files used an older yfinance
+label style). Also holds the systematic assumption rules for 500
+names — no per-ticker files at this scale.
 """
 import statistics
 import warnings
@@ -58,6 +58,12 @@ DIV_G1_CAP = 0.18
 FCFE_G_CAP = 0.20
 SECTOR_MIN_COUNT = 5       # else fall back to index-wide median
 
+# Bump whenever model/assumption logic changes. The builder stamps it
+# into each per-ticker resume-cache record and refuses to resume from
+# a different version, so a mid-day code change can't mix vintages in
+# one published snapshot.
+MODEL_VERSION = "2026-12-12-tier3"
+
 
 def _norm(s):
     return "".join(str(s).split()).casefold()
@@ -102,19 +108,29 @@ def map_statement(df, names):
 def latest_mapped(mapped):
     """{year: {...}} -> (chosen_year, {engine: value, non-None only}).
 
-    Takes the latest column with at least one resolved value. Yahoo
-    sometimes serves a stub latest column (only share/EPS rows, e.g.
-    FDS 2026-08-31, FERG 2025-12-31) ahead of full statements; taking
-    the max column unconditionally kills those tickers. Falls back to
-    the newest fully-populated column instead.
+    Takes the newest column carrying a majority of the fields this
+    ticker ever populates. Yahoo sometimes serves a stub latest column
+    (only share/EPS rows, e.g. FDS 2026-08-31, FERG 2025-12-31) ahead
+    of full statements; the old any-value rule took that stub and
+    stitched a near-empty statement into the models. The denominator
+    is fields populated in ANY column (not all mapped names), so a
+    bank whose balance sheet never has Inventory is judged against
+    its own usual fields and a normal newest column is unchanged.
+    Falls back to the newest column with any value if none qualifies.
     """
     if not mapped:
         return None, {}
-    for y in sorted(mapped.keys(), reverse=True):
+    ever = {k for d in mapped.values() for k, v in d.items() if v is not None}
+    years = sorted(mapped.keys(), reverse=True)
+    for y in years:
+        d = {k: v for k, v in mapped[y].items() if v is not None}
+        if ever and len(d) * 2 > len(ever):
+            return y, d
+    for y in years:
         d = {k: v for k, v in mapped[y].items() if v is not None}
         if d:
             return y, d
-    return sorted(mapped.keys())[-1], {}
+    return years[-1], {}
 
 
 def annual_dividend_sums(div_list):

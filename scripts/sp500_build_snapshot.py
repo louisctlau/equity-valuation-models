@@ -3,7 +3,7 @@
 
 Pass 1: per ticker, fetch yfinance statements/info/dividends/price,
 map to the study's engine names, apply systematic assumptions, compute
-Category 1 + 3 models via scripts/models.py. Results are written
+Category 1 + 3 models via scripts/models_v2.py. Results are written
 incrementally to data/snapshot/snapshot_work/<TICKER>.json, so a rerun
 resumes instead of restarting (rate-limit safety).
 
@@ -38,10 +38,11 @@ import warnings
 warnings.filterwarnings("ignore")
 import yfinance as yf
 
-import sp500_lib as L
-from models import (MIN_KE_G_SPREAD, annualized_dividend, book_value,
-                    cost_of_equity, ddm_gordon, ddm_two_stage, fcfe_base,
-                    fcfe_model, liquidation, replacement_cost, shares_out)
+import sp500_lib_v2 as L
+from models_v2 import (MIN_KE_G_SPREAD, annualized_dividend, book_value,
+                       cost_of_equity, ddm_gordon, ddm_two_stage, fcfe_base,
+                       fcfe_components, fcfe_model, liquidation,
+                       replacement_cost, rescale_shares, shares_out)
 
 ROOT = Path(__file__).resolve().parent.parent
 SP = ROOT / "data" / "sp500"
@@ -156,7 +157,17 @@ def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob,
         if m and chosen != sorted(m.keys())[-1]:
             fallbacks_pre.append(
                 f"{label} uses {chosen}; latest column "
-                f"{sorted(m.keys())[-1]} was empty in Yahoo's feed")
+                f"{sorted(m.keys())[-1]} was a stub/empty in Yahoo's feed")
+    # Mixed statement years: income and balance sheet from fiscal years
+    # more than a year apart means the models stitch different eras
+    # (e.g. a fresh stub income column against an old balance sheet).
+    try:
+        if abs(int(str(fy)[:4]) - int(str(bs_y)[:4])) > 1:
+            fallbacks_pre.append(
+                f"mixed statement years: income FY end {fy}, balance "
+                f"sheet {bs_y}, cash flow {cf_y}")
+    except (TypeError, ValueError):
+        pass
     raw = {"dividends": div_list,
            "valuation_date": str(date.today()),
            "dilutedShares": bs_d.get("Ordinary Shares Number")
@@ -171,15 +182,13 @@ def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob,
     # than 2x either way, rescale shares into price-class units so the
     # per-share models stay live and sane. Generic: catches any future
     # dual-class mismatch, not just BRK.B.
+    sh, share_ratio = rescale_shares(price, sh, info.get("marketCap"))
     share_note = None
-    mktcap = info.get("marketCap")
-    if price and sh and mktcap:
-        ratio = mktcap / (price * sh)
-        if ratio > 2 or ratio < 0.5:
-            sh = mktcap / price
-            share_note = ("shares rescaled to market cap / price "
-                          "(statement share count inconsistent with the "
-                          f"priced share class, {max(ratio, 1 / ratio):,.1f}x off)")
+    if share_ratio is not None:
+        share_note = ("shares rescaled to market cap / price "
+                      "(statement share count inconsistent with the "
+                      f"priced share class, "
+                      f"{max(share_ratio, 1 / share_ratio):,.1f}x off)")
     d0 = annualized_dividend(c)
 
     # Systematic assumptions.
@@ -190,7 +199,9 @@ def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob,
         ci = {k: v for k, v in inc.get(y, {}).items() if v is not None}
         cc = {k: v for k, v in cf.get(y, {}).items() if v is not None}
         if ci and cc:
-            bases[y] = fcfe_base({"inc": ci, "cf": cc})
+            base_y = fcfe_base({"inc": ci, "cf": cc})
+            if base_y is not None:  # all-three-missing years are not bases
+                bases[y] = base_y
     byears = sorted(bases.keys())[-6:]
     fcfe_g, fcfe_note = L.FCFE_G_FALLBACK, "fallback"
     if len(byears) >= 2:
@@ -226,7 +237,7 @@ def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob,
         fallbacks.append(
             f"Gordon DDM N/A: ke-g spread {100 * (ke - L.GORDON_G):.2f}pp "
             f"below the {100 * MIN_KE_G_SPREAD:.0f}pp floor")
-    if ke - L.TERMINAL_G < MIN_KE_G_SPREAD:
+    if ke - L.TERMINAL_G < MIN_KE_G_SPREAD and fcfe_base(c) is not None:
         fallbacks.append(
             f"FCFE N/A: ke-terminal-g spread "
             f"{100 * (ke - L.TERMINAL_G):.2f}pp below the "
@@ -235,10 +246,27 @@ def build_record(meta, inc, bs, cf, info, div_list, price, rf, glob,
         fallbacks.append("liabilities via assets-minus-equity")
     if info.get("beta") is None:
         fallbacks.append("beta=1.0")
+    elif float(info["beta"]) != beta:
+        fallbacks.append(
+            f"beta clipped {float(info['beta']):.2f} -> {beta:.2f} "
+            "(sane band -0.5 to 3.0) for cost of equity")
     if bs_d.get("Ordinary Shares Number") is None:
         fallbacks.append("shares via info sharesOutstanding")
     if cf_d.get("Issuance Of Debt") is None:
         fallbacks.append("debt issuance treated as 0 in FCFE base")
+    # FCFE components that silently defaulted to 0 get named; all three
+    # missing makes the model N/A (fcfe_base returns None).
+    comp = fcfe_components(c)
+    missing = [label for key, label in
+               (("da", "D&A"), ("capex", "capex"),
+                ("dwc", "working-capital change")) if comp[key] is None]
+    if len(missing) == 3:
+        fallbacks.append(
+            "FCFE N/A: D&A, capex and working-capital change all "
+            "missing from the cash-flow statement")
+    else:
+        for label in missing:
+            fallbacks.append(f"{label} treated as 0 in FCFE base")
 
     return {
         "ticker": meta["symbol"], "yahoo_symbol": meta["yahoo_symbol"],
@@ -299,10 +327,17 @@ def main():
     ok, failed = [], []
     for i, meta in enumerate(consts, 1):
         wpath = WORK / f"{meta['symbol']}.json"
-        if (not args.force and wpath.exists()
-                and json.loads(wpath.read_text()).get("snapshot_date") == today):
-            ok.append(meta["symbol"])
-            continue
+        if not args.force and wpath.exists():
+            try:
+                cached = json.loads(wpath.read_text())
+            except Exception:
+                cached = {}
+            # Resume only from today's cache built by the same model
+            # version: a code change mid-day must not mix vintages.
+            if (cached.get("snapshot_date") == today
+                    and cached.get("model_version") == L.MODEL_VERSION):
+                ok.append(meta["symbol"])
+                continue
         rec = None
         for attempt in range(3):
             try:
@@ -318,6 +353,7 @@ def main():
             failed.append(meta["symbol"])
         else:
             rec["snapshot_date"] = today
+            rec["model_version"] = L.MODEL_VERSION
             wpath.write_text(json.dumps(rec, indent=1))
             ok.append(meta["symbol"])
         if i % 50 == 0:
@@ -369,7 +405,7 @@ def main():
             r["models"]["ev_ebita"] = (ev - (ci["debt"] or 0) + (ci["cash"] or 0)) / sh
         else:
             r["models"]["ev_ebita"] = None
-            r["notes"].append("EV/EBITA N/A: no valid sector median or EBIT<=0")
+            r["notes"].append("EV/EBIT N/A: no valid sector median or EBIT<=0")
         r["sector_medians"] = medians[r["sector"]]
 
     model_keys = ["ddm_gordon", "ddm_two_stage", "fcfe", "pe_comps",
