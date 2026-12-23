@@ -104,14 +104,6 @@
   "cik": "915913"
  },
  {
-  "symbol": "ARE",
-  "yahoo_symbol": "ARE",
-  "name": "Alexandria Real Estate Equities",
-  "sector": "Real Estate",
-  "sub_industry": "Office REITs",
-  "cik": "1035443"
- },
- {
   "symbol": "ALGN",
   "yahoo_symbol": "ALGN",
   "name": "Align Technology",
@@ -774,6 +766,14 @@
   "sector": "Communication Services",
   "sub_industry": "Cable & Satellite",
   "cik": "1091667"
+ },
+ {
+  "symbol": "LNG",
+  "yahoo_symbol": "LNG",
+  "name": "Cheniere Energy",
+  "sector": "Energy",
+  "sub_industry": "Oil & Gas Storage & Transportation",
+  "cik": "3570"
  },
  {
   "symbol": "CVX",
@@ -2560,14 +2560,6 @@
   "cik": "895421"
  },
  {
-  "symbol": "MOS",
-  "yahoo_symbol": "MOS",
-  "name": "Mosaic Company (The)",
-  "sector": "Materials",
-  "sub_industry": "Fertilizers & Agricultural Chemicals",
-  "cik": "1285785"
- },
- {
   "symbol": "MSI",
   "yahoo_symbol": "MSI",
   "name": "Motorola Solutions",
@@ -3150,6 +3142,14 @@
   "sector": "Industrials",
   "sub_industry": "Electrical Components & Equipment",
   "cik": "1024478"
+ },
+ {
+  "symbol": "ROIV",
+  "yahoo_symbol": "ROIV",
+  "name": "Roivant Sciences",
+  "sector": "Health Care",
+  "sub_industry": "Biotechnology",
+  "cik": "1635088"
  },
  {
   "symbol": "ROL",
