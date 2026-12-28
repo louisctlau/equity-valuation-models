@@ -247,7 +247,16 @@ def batch_label(man):
     return man["snapshot_date"]
 
 
-def batch_age(man):
+# A batch more than this many weekdays old gets a visible stale
+# warning. Weekdays approximate trading days (holidays are not
+# modelled): a Thursday batch before a Friday holiday reads 2
+# weekdays old on Monday — no warning, correctly, since the Monday
+# batch is not due until that evening — and 3 on Tuesday, when a
+# missing Monday batch really is a failed refresh.
+STALE_WEEKDAYS = 2
+
+
+def batch_age(man, today=None):
     """(calendar_days, weekdays) from the batch date to Toronto today.
 
     The batch date is the snapshot_datetime's Toronto calendar date
@@ -270,7 +279,8 @@ def batch_age(man):
                 man["snapshot_date"], "%Y-%m-%d").date()
         except Exception:
             return None, None
-    today = datetime.now(ZoneInfo("America/Toronto")).date()
+    if today is None:
+        today = datetime.now(ZoneInfo("America/Toronto")).date()
     cal = (today - batch_date).days
     weekdays, d = 0, batch_date
     while d < today:
@@ -278,6 +288,15 @@ def batch_age(man):
         if d.weekday() < 5:
             weekdays += 1
     return cal, weekdays
+
+
+def is_stale_snapshot(man, today=None):
+    """True when the batch is more than STALE_WEEKDAYS weekdays old.
+
+    An unparseable manifest date is not called stale here — schema
+    validation upstream refuses to render that snapshot at all."""
+    _cal, weekdays = batch_age(man, today=today)
+    return weekdays is not None and weekdays > STALE_WEEKDAYS
 
 
 def rf_label(man):
@@ -366,14 +385,17 @@ def main():
         f"{man['ok']} of {man['universe']} "
         f"constituents valued · {len(man['failed'])} failed · "
         f"{rf_label(man)} · ERP {man['erp']:.1%} · "
-        f"refreshed daily. Sector medians anchor the relative models."
+        f"refreshed each NYSE trading day (weekday evenings; weekends "
+        f"and market holidays keep the prior batch). Sector medians "
+        f"anchor the relative models."
     )
-    if weekday_age is not None and weekday_age > 2:
+    if weekday_age is not None and weekday_age > STALE_WEEKDAYS:
         st.warning(
             f"Stale snapshot: this batch is {weekday_age} weekdays old "
-            f"(loaded {batch_label(man)}, data via {data_source}). "
-            "The daily refresh may have failed — treat every value "
-            "below as of the batch date, not today.")
+            f"(more than {STALE_WEEKDAYS}; loaded {batch_label(man)}, "
+            f"data via {data_source}). A trading-day refresh may have "
+            "failed — treat every value below as of the batch date, "
+            "not today.")
     st.page_link("pages/changelog.py", label="Changelog")
     tab_lookup, tab_breadth = st.tabs(["Ticker lookup", "Market breadth"])
 
@@ -595,8 +617,8 @@ def main():
                 column_config={
                     c: st.column_config.NumberColumn(c, format="$%,.2f")
                     for c in ("Price", "Mean model", "Median model")})
-            st.caption("History starts 2026-10-25 and grows with each daily "
-                       "batch; it tracks the snapshot's own model values, not "
+            st.caption("History starts 2026-10-25 and grows with each "
+                       "trading-day batch; it tracks the snapshot's own model values, not "
                        "revised fundamentals.")
 
 

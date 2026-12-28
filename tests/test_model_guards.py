@@ -123,6 +123,66 @@ def test_constituent_validation():
     assert F.validate_constituents(bad, cols)                 # blank sector
 
 
+def test_ke_g_floor_boundary():
+    # The floor as shipped is 2pp: exactly at it computes, a hair
+    # below is N/A. (Changing the floor is a numbers decision, not
+    # a test change — this pins current behaviour.)
+    assert M.MIN_KE_G_SPREAD == 0.02
+    c = _company(divs=[["2026-06-01", 1.0]] * 4)
+    assert M.ddm_gordon(c, 0.07, 0.05) is not None        # spread == 2pp
+    assert M.ddm_gordon(c, 0.0699, 0.05) is None          # spread < 2pp
+    c2 = _company(inc={"Net Income": 100.0},
+                  cf={"Capital Expenditure": -10.0})
+    assert M.fcfe_model(c2, 0.0475, 0.08, 0.0275, 10.0) is not None
+    assert M.fcfe_model(c2, 0.0474, 0.08, 0.0275, 10.0) is None
+    # Non-positive dividend / shares stay N/A regardless of spread.
+    assert M.ddm_gordon(_company(), 0.09, 0.05) is None
+    assert M.fcfe_model(c2, 0.09, 0.08, 0.0275, 0) is None
+    assert M.fcfe_model(c2, 0.09, 0.08, 0.0275, None) is None
+
+
+def test_publish_gate_as_is():
+    # Publish gate as shipped: full universe + >=490 valued, subset
+    # never publishes. (Quality gates beyond count are Tier 1 item 5,
+    # not added here.)
+    try:
+        import sp500_build_snapshot as B
+    except ImportError:
+        print("skip test_publish_gate_as_is (yfinance unavailable)")
+        return
+    assert B.MIN_PUBLISH_OK == 490
+    assert B.publish_refusal(0, 503, 503, 503) is None
+    assert B.publish_refusal(0, 503, 503, 490) is None     # at floor
+    assert B.publish_refusal(0, 503, 503, 489)             # below floor
+    assert B.publish_refusal(10, 10, 503, 10)              # subset
+    assert B.publish_refusal(0, 495, 503, 495)             # truncated universe
+    assert B.publish_refusal(0, 503, 503, 0)
+
+
+def test_stale_snapshot_threshold():
+    # >2 weekdays old warns; weekends/holiday-adjacent Mondays don't.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import app as A
+    except ImportError:
+        print("skip test_stale_snapshot_threshold (streamlit unavailable)")
+        return
+    from datetime import date
+    man = {"snapshot_date": "2026-12-24",
+           "snapshot_datetime": "2026-12-24T18:20-05:00"}  # Thursday batch
+    assert A.STALE_WEEKDAYS == 2
+    assert A.batch_age(man, today=date(2026, 12, 24)) == (0, 0)
+    assert not A.is_stale_snapshot(man, today=date(2026, 12, 28))  # Mon: 2
+    assert A.is_stale_snapshot(man, today=date(2026, 12, 29))      # Tue: 3
+    # Friday batch over a plain weekend: Monday is 1 weekday, no warning.
+    man = {"snapshot_date": "2026-12-18"}                            # Friday
+    assert not A.is_stale_snapshot(man, today=date(2026, 12, 21))
+    assert A.is_stale_snapshot(man, today=date(2026, 12, 23))      # Wed: 3
+    # Unparseable date: not stale here (schema validation refuses it).
+    assert A.batch_age({}, today=date(2026, 12, 28)) == (None, None)
+    assert not A.is_stale_snapshot({}, today=date(2026, 12, 28))
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]

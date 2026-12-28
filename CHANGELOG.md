@@ -1,5 +1,10 @@
 # Changelog — S&P 500 Valuation
 
+## 2026-12-28 — Freshness wording, pinned requirements, guard tests (audit Tier 2 items 14+17)
+- **Freshness labelling:** the header caption no longer says "refreshed daily" — it now reads "refreshed each NYSE trading day (weekday evenings; weekends and market holidays keep the prior batch)", and the history caption says "trading-day batch". The stale-snapshot warning (batch more than 2 weekdays old, `STALE_WEEKDAYS`) is unchanged in threshold and now names it; a Thursday batch before a Friday holiday correctly shows no warning on Monday (2 weekdays, Monday batch not due until evening) and warns Tuesday (3). No model, floor, grid or snapshot numbers changed; snapshot not rebuilt.
+- **Requirements pinned** to known-good venv minors (`~=`, patch-only): streamlit 1.66, matplotlib 3.11, yfinance 1.7, pandas 3.1, requests 2.34, lxml 6.1 — a Cloud rebuild can no longer jump a minor silently.
+- **Tests:** `tests/test_model_guards.py` grows 7 → 10 (ke−g floor boundary at exactly 2pp for Gordon/FCFE, publish gate as-is — full universe + ≥490, subset/truncated refused, stale threshold incl. holiday-adjacent Monday). Run with the project venv for full coverage; system python skips the yfinance/streamlit-dependent two.
+
 ## 2026-12-12 — Hygiene: schema validation, honest labels, guard tests
 - **Snapshot schema validation (app):** `latest.json`/`history.json` are shape-checked on load (manifest keys, per-record keys, all 9 model keys, assumptions). A schema-invalid GitHub copy falls back to the bundled file; if both fail, the app shows an error naming the missing keys instead of a page of n/a. Current production files pass.
 - **EV/EBITA relabelled EV/EBIT:** EBIT was always the actual input (amortization is not broken out); the model row, methodology, builder note and README now say EV/EBIT. Snapshot key `ev_ebita` unchanged. The other eight labels were checked against their formulas and confirmed.
